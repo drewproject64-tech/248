@@ -3,7 +3,10 @@ import json
 import os
 import re
 import time
+from contextlib import contextmanager
 from decimal import Decimal, DivisionByZero, InvalidOperation, localcontext
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -112,6 +115,38 @@ HANDLERS = {"count": count_words, "calc": calculate, "convert": convert}
 WELCOME = "Welcome to 248. Choose Word Counter, Calculator, or Unit Converter below."
 
 
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path not in ("/", "/health"):
+            self.send_error(404)
+            return
+        body = b"OK\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass
+
+
+@contextmanager
+def health_server(port):
+    if not port:
+        yield
+        return
+
+    with ThreadingHTTPServer(("0.0.0.0", int(port)), HealthHandler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 class TelegramError(Exception):
     def __init__(self, code, retry_after=None):
         super().__init__(f"Telegram API error {code}")
@@ -202,9 +237,12 @@ class Bot:
                                     raise
                     offset = update["update_id"] + 1
             except TelegramError as error:
-                if error.code in (401, 404, 409):
-                    raise SystemExit(f"{error}. Check the token and run only one polling instance.") from None
-                print(error, flush=True)
+                if error.code in (401, 404):
+                    raise SystemExit(f"{error}. Check the bot token.") from None
+                if error.code == 409:
+                    print("Telegram polling conflict. Retrying while the previous instance shuts down.", flush=True)
+                else:
+                    print(error, flush=True)
                 time.sleep(error.retry_after or 5)
             except (URLError, TimeoutError):
                 print("Telegram connection interrupted. Retrying.", flush=True)
@@ -218,8 +256,10 @@ def main():
     bot = Bot(token)
     try:
         bot.setup()
-        print(f"@{USERNAME} is polling for messages.", flush=True)
-        bot.run()
+        # Render web services require an HTTP port. Workers run without one.
+        with health_server(os.environ.get("PORT")):
+            print(f"@{USERNAME} is polling for messages.", flush=True)
+            bot.run()
     except (TelegramError, URLError, TimeoutError):
         raise SystemExit("Telegram setup failed. Check the token and connection, then restart.") from None
     except KeyboardInterrupt:
